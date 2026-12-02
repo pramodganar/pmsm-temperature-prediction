@@ -2,6 +2,7 @@
 
 A regression model that estimates the permanent-magnet temperature (`pm`, °C) of a permanent-magnet synchronous motor. It only uses readings you can get while the motor is running: voltage, current, motor speed, coolant and ambient temperature. You can use it through a Streamlit app, a Flask REST API or a CLI, and all three go through the same inference code.
 
+[![tests](https://github.com/pramodganar/pmsm-temperature-prediction/actions/workflows/tests.yml/badge.svg)](https://github.com/pramodganar/pmsm-temperature-prediction/actions/workflows/tests.yml)
 [![Live demo](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://pmsm-temperature-prediction-dmtwdmtp9stfq6kyg84vh8.streamlit.app/)
 ![Python 3.11](https://img.shields.io/badge/python-3.11-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -116,7 +117,7 @@ tests/               pytest suite
 ## Testing
 
 ```bash
-pytest    # 15 tests: pipeline, CLI predictions, API, data export
+pytest    # 15 tests: pipeline, CLI predictions, API, data export; CI runs them on every push
 ```
 
 ## Limitations
