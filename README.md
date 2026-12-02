@@ -1,198 +1,130 @@
-# PMSM Permanent Magnet Temperature Prediction
+# PMSM Permanent-Magnet Temperature Prediction
 
-Regression project to predict the permanent magnet tooth temperature (`pm`) of a
-permanent magnet synchronous motor (PMSM) from electrical and thermal sensor
-readings recorded across many driving cycles.
+Regression model that estimates the permanent-magnet temperature (`pm`, °C) of a permanent-magnet synchronous motor from sensor readings available in operation: voltage, current, motor speed, coolant and ambient temperature. It is served through a Streamlit app, a Flask REST API and a CLI, all using the same inference pipeline.
 
-**Live demo:** https://pmsm-temperature-prediction-dmtwdmtp9stfq6kyg84vh8.streamlit.app/
+[![Live demo](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://pmsm-temperature-prediction-dmtwdmtp9stfq6kyg84vh8.streamlit.app/)
+![Python 3.11](https://img.shields.io/badge/python-3.11-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-## Problem
+## Why it matters
 
-The magnet temperature cannot be measured reliably in a deployed motor, but it
-drives performance and protection limits. The goal is to estimate `pm` (°C) from
-quantities that are measurable in operation: voltage and current components,
-motor speed, coolant temperature, and ambient temperature.
-
-## Data
-
-- Source: the `electric_motor_temperature` table of a provided SQLite database
-  (`Regression.db`), exported to CSV for this pipeline. The same underlying
-  measurements are published publicly as the Kaggle
-  [Electric Motor Temperature](https://www.kaggle.com/datasets/wkirgsn/electric-motor-temperature)
-  dataset.
-- One row per timestep; each `profile_id` is a separate measurement session.
-- Target: `pm`. Features: `u_q`, `u_d`, `i_d`, `i_q`, `motor_speed`, `coolant`,
-  `ambient`. `profile_id` is a grouping key, not a feature.
-- The source table holds ~1.33M records; the extract used here is capped at
-  2^20 lines (Excel's row limit), giving 1,048,575 rows over 54 sessions.
-- About 6.4% of rows have a missing value, in two linked blocks
-  (`u_d`+`motor_speed`, and `i_q`+`profile_id`).
-
-The full raw dataset (~100 MB) is not tracked in git. To retrain, recreate
-`data/raw/electric_motor_temperature.csv` from the source database:
-
-```bash
-python scripts/export_raw.py --db path/to/Regression.db
-```
-
-The reported numbers are reproducible only from that provided extract. The
-public Kaggle copy is the same measurement campaign but a different release:
-~1.33M rows, extra columns (stator temperatures, torque), and none of the
-missing-value blocks described above, so a model retrained from it will score
-differently. A small `data/sample/` extract is included so the prediction
-script and app work out of the box, and the trained model is committed under
-`models/`, so cloning is enough to run predictions without the full data or a
-training run.
-
-## Approach
-
-1. **EDA** (`notebooks/01_eda.ipynb`). Distributions, missingness pattern, and
-   the session structure. Within a session the readings are a dense time series
-   with near-perfect step-to-step autocorrelation, consecutive rows are almost
-   identical.
-2. **Preprocessing** (`notebooks/02_preprocessing.ipynb`). Drop rows with no
-   `profile_id` (they can't be grouped), then split by holding out whole
-   sessions so no session appears in both train and test. Imputation and scaling
-   live inside the model pipeline and are fit on training data only.
-3. **Baseline** (`notebooks/03_modeling.ipynb`). Linear regression as a
-   reference point, reported against a mean predictor.
-4. **Model comparison** (`notebooks/04_model_comparison.ipynb`). Ridge, Lasso,
-   random forest and histogram gradient boosting under grouped cross-validation,
-   with a light grid search on the winner.
-5. **Feature engineering check** (`notebooks/05_feature_engineering.ipynb`).
-   Physically motivated features (current and voltage magnitudes, electrical
-   power) tested. They nudged the single held-out test RMSE down (10.84 to 10.56)
-   but did not improve grouped cross-validation, so they were left out rather than
-   selected on one holdout.
-6. **Evaluation** (`notebooks/06_evaluation.ipynb`). Residual diagnostics and a
-   per-session error breakdown.
-7. **Interpretation** (`notebooks/07_interpretation.ipynb`). Permutation
-   importance on the held-out sessions, cross-checked against linear
-   coefficients.
-
-### Why the split is grouped
-
-Because consecutive rows within a session are nearly identical, a random
-train/test split would scatter near-duplicate neighbours across both sides and
-report a falsely optimistic score. Holding out whole sessions is what makes the
-test set a fair measure of performance on a motor run the model has not seen.
-The random forest makes this concrete: it fits the training rows almost
-perfectly but generalises worse than linear regression to unseen sessions.
+Magnet temperature limits a motor's performance and protection, but it can't be measured reliably in a deployed motor. A model that estimates it from routine sensor readings replaces a sensor that can't be fitted.
 
 ## Results
 
-Test RMSE 10.8 °C and R² 0.67 on motor runs the model never saw, against a
-mean-predictor floor of ~19.6 °C. The grouped split is what makes these numbers
-honest, and it flips the model ranking: a random forest that looks perfect on
-training generalises worse than linear regression.
+Evaluated on **11 held-out motor sessions the model never saw** (trained on 43):
 
-Selected model: tuned histogram gradient boosting
-(`learning_rate=0.05`, `max_iter=200`). Metrics on the held-out sessions:
+| Model | Test RMSE (°C) | Test MAE (°C) | Test R² |
+|---|---|---|---|
+| Mean baseline | 19.57 | 16.93 | -0.07 |
+| Linear regression | 11.74 | 9.20 | 0.61 |
+| Random forest | 13.21 | 10.36 | 0.51 |
+| **Gradient boosting (tuned)** | **10.84** | **8.45** | **0.67** |
 
-| model                     | test RMSE | test MAE | test R² |
-|---------------------------|-----------|----------|---------|
-| mean baseline             | 19.57     | 16.93    | -0.07   |
-| linear regression         | 11.74     | 9.20     | 0.61    |
-| random forest             | 13.21     | 10.36    | 0.51    |
-| gradient boosting (tuned) | **10.84** | **8.45** | **0.67**|
+Selected model: `HistGradientBoostingRegressor` (`learning_rate=0.05`, `max_iter=200`). The committed `models/model.joblib` is the same pipeline refit on all 54 sessions, after the held-out split had served its purpose.
 
-These numbers come from the model trained on the 43 training sessions and scored
-on the 11 held-out sessions. The committed `models/model.joblib` is the same
-pipeline refit on all 54 sessions for deployment, once that split had served its
-purpose of giving an honest estimate.
-
-The aggregate hides real variation: per-session RMSE on the held-out runs ranges
-from about 5 °C to 20 °C, so the model is accurate on runs that resemble the
-training data and weak on operating regimes it hasn't seen. With only 54 sessions
-in total, a couple of unusual held-out runs move the headline number a lot. The
-test RMSE is best read together with that spread.
+The average hides variation: RMSE per held-out session ranges from about 5 °C to 20 °C. The model is accurate on runs that resemble the training data and weaker on operating regimes it hasn't seen.
 
 ![Test error per held-out session](reports/figures/session_rmse.png)
 
-### What drives the prediction
-
-Ambient temperature, the d-axis voltage, coolant temperature and motor speed are
-the strongest contributors, and the directions are physically sensible: hotter
-surroundings, faster operation and a warmer coolant loop go with a hotter magnet.
-No single sensor dominates, the estimate is genuinely multivariate.
-
-![Permutation importance](reports/figures/permutation_importance.png)
-
-## Repository layout
-
-```
-data/          sample extract (raw and processed are gitignored)
-notebooks/     exploration, numbered by stage
-scripts/       raw-data export from the provided SQLite database
-src/           reusable modules (data prep, features, model, evaluation)
-models/        trained model artifact
-reports/       figures
-tests/         pipeline smoke tests
-train.py       train, report held-out metrics, and save the model
-predict.py     load the model and score a batch of records
-app.py         streamlit app for single and batch predictions
-api.py         flask json endpoint (POST /predict), same pipeline
-```
-
-## How to run
-
-Requires Python 3.11.
+## Quick start
 
 ```bash
 python -m venv .venv
-# Windows
-.venv\Scripts\activate
-# macOS / Linux
-source .venv/bin/activate
-
+source .venv/bin/activate         # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-Score the included sample with the committed model (no training needed):
+The trained model and a sample extract are committed, so all three interfaces work straight after cloning:
 
 ```bash
+# Batch scoring (CLI)
 python predict.py --input data/sample/records.csv --output predictions.csv
-```
 
-Or use the interactive app for single and batch predictions (also
-[hosted here](https://pmsm-temperature-prediction-dmtwdmtp9stfq6kyg84vh8.streamlit.app/)):
-
-```bash
+# Interactive app: single and batch predictions
 streamlit run app.py
+
+# REST API on http://127.0.0.1:8000
+python api.py
 ```
 
-Or serve the model as a JSON endpoint. Both the app and the API score through the
-same `predict.predict`, so they return identical results:
+### API
+
+`GET /health` is a liveness check. `POST /predict` accepts one record or a list and returns a `pm` prediction for each:
 
 ```bash
-python api.py
 curl -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" \
   -d '{"u_q":50,"u_d":-10,"i_d":-50,"i_q":30,"motor_speed":2500,"coolant":25,"ambient":24}'
 ```
 
-The endpoint accepts one record object or a list of them and returns a `pm`
-prediction for each.
+The app, API and CLI all score through the same `predict.predict`, so they return identical results.
 
-Retrain from the full dataset (requires the raw CSV in `data/raw/`):
+## How it works
+
+### Leakage-safe evaluation
+
+Each `profile_id` is one measurement session, recorded as a dense time series in which consecutive rows are nearly identical. A random train/test split would put near-duplicate neighbours on both sides and report an inflated score. Holding out **whole sessions**, in both the test split (`GroupShuffleSplit`) and cross-validation (`GroupKFold`), measures performance on a motor run the model hasn't seen.
+
+This changes which model wins. The random forest fits the training rows almost perfectly but does worse than linear regression on unseen sessions.
+
+### Pipeline
+
+1. **EDA:** distributions, missing-value pattern, session structure ([notebooks/01_eda.ipynb](notebooks/01_eda.ipynb))
+2. **Preprocessing:** drop rows with no `profile_id`, which can't be grouped, then split by session. Imputation and scaling sit inside the model pipeline and are fit on training data only.
+3. **Model comparison:** Ridge, Lasso, random forest and histogram gradient boosting under grouped cross-validation, with a light grid search on the winner
+4. **Feature engineering check:** current and voltage magnitudes and electrical power lowered the single held-out RMSE (10.84 → 10.56) but did not improve grouped cross-validation, so they were left out rather than selected on one holdout
+5. **Evaluation and interpretation:** residual diagnostics, per-session errors, permutation importance cross-checked against linear coefficients
+
+### What drives the prediction
+
+Ambient temperature, d-axis voltage, coolant temperature and motor speed contribute most, and the directions make physical sense: hotter surroundings, faster operation and warmer coolant go with a hotter magnet. No single sensor dominates.
+
+![Permutation importance](reports/figures/permutation_importance.png)
+
+## Data
+
+- Source: the `electric_motor_temperature` table of the provided `Regression.db` SQLite database. The same measurement campaign is public as the Kaggle [Electric Motor Temperature](https://www.kaggle.com/datasets/wkirgsn/electric-motor-temperature) dataset.
+- 1,048,575 rows over 54 sessions (the extract is capped at Excel's row limit; the source table has ~1.33M).
+- Features: `u_q`, `u_d`, `i_d`, `i_q`, `motor_speed`, `coolant`, `ambient`. Target: `pm`. `profile_id` is the grouping key, not a feature.
+- About 6.4% of rows have a missing value, in two linked blocks (`u_d` + `motor_speed`, and `i_q` + `profile_id`).
+
+The raw dataset (~100 MB) is not tracked in git. To retrain, recreate it from the source database:
 
 ```bash
-python train.py
+python scripts/export_raw.py --db path/to/Regression.db
+python train.py               # trains, reports held-out metrics, saves models/model.joblib
 ```
 
-Run the tests:
+The reported numbers reproduce only from that extract. The public Kaggle release has more rows, extra columns and none of the missing-value blocks, so a model retrained on it will score differently.
+
+## Project structure
+
+```
+src/                 data prep, features, model, evaluation modules
+train.py             train, report held-out metrics, save the model
+predict.py           CLI batch scoring (shared inference function)
+api.py               Flask REST API
+app.py               Streamlit app
+scripts/export_raw.py  export raw data from the SQLite source
+models/              trained model artifact
+data/sample/         small extract for out-of-the-box predictions
+notebooks/           EDA through interpretation, numbered by stage
+reports/figures/     evaluation figures
+tests/               pytest suite
+```
+
+## Testing
 
 ```bash
-pytest
+pytest    # 15 tests: pipeline, CLI predictions, API, data export
 ```
 
-## Notes
+## Limitations
 
-- A fixed random seed is used throughout for reproducibility.
-- Imputation and scaling are fit inside the pipeline on training data only, so
-  the same steps run identically at training and prediction time.
-- The train/test split and cross-validation hold out whole `profile_id`
-  sessions to avoid leakage from autocorrelated consecutive measurements.
+- **Small number of sessions.** With 54 sessions, a couple of unusual held-out runs move the headline RMSE noticeably, so read it together with the per-session spread.
+- **Unseen operating regimes.** Errors are largest on sessions unlike anything in training. More varied driving cycles would help more than a different model.
+- **No temporal features.** Each row is predicted on its own. Lagged or smoothed readings from the session history are the obvious next experiment, since magnet temperature responds slowly.
 
 ## License
 
-Released under the MIT License. See `LICENSE`.
+[MIT](LICENSE)
